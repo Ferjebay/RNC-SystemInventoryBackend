@@ -6,6 +6,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { CommonModule } from './common/common.module';
 import { ServeStaticModule } from '@nestjs/serve-static';
 import { join } from 'path';
+import { sslBaseDatos } from './config/db-ssl.config';
 import { AuthModule } from './auth/auth.module';
 import { MessagesWsModule } from './messages-ws/messages-ws.module';
 import { ProductsModule } from './products/products.module';
@@ -30,11 +31,9 @@ import { DashboardModule } from './dashboard/dashboard.module';
     ConfigModule.forRoot(),
 
     TypeOrmModule.forRoot({
-      ssl: process.env.STAGE == 'prod',
+      ssl: sslBaseDatos(process.env.STAGE == 'prod'),
       extra: {
-        ssl: process.env.STAGE == 'prod'
-        ? { rejectUnauthorized: false }
-        : null
+        ssl: sslBaseDatos(process.env.STAGE == 'prod') || null
       },
       type: 'postgres',
       host: process.env.DB_HOST,

@@ -1,10 +1,11 @@
 import { DataSource } from 'typeorm';
 import { join } from 'path';
 import * as dotenv from 'dotenv';
+import { sslBaseDatos } from './config/db-ssl.config';
 
 dotenv.config();
 
-const useSSL = process.env.STAGE === 'prod' && process.env.DB_SSL !== 'false';
+const ssl = sslBaseDatos(process.env.STAGE === 'prod');
 
 /**
  * DataSource que usa el CLI de TypeORM (migration:generate / run / revert).
@@ -18,9 +19,9 @@ export const AppDataSource = new DataSource({
   database: process.env.DB_NAME,
   username: process.env.DB_USERNAME,
   password: process.env.DB_PASSWORD,
-  ssl: useSSL ? { rejectUnauthorized: false } : false,
+  ssl,
   extra: {
-    ssl: useSSL ? { rejectUnauthorized: false } : null,
+    ssl: ssl || null,
   },
   entities: [join(__dirname, '**/*.entity{.ts,.js}')],
   migrations: [join(__dirname, 'migrations/*{.ts,.js}')],
