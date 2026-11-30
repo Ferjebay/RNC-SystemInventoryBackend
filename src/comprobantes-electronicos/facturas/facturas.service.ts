@@ -7,14 +7,22 @@ import { Injectable, forwardRef, Inject, BadRequestException, Logger } from '@ne
 import { Sucursal } from 'src/sucursal/entities/sucursal.entity';
 import { Company } from 'src/companies/entities/company.entity';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, In, Not, Repository } from 'typeorm';
 import { CustomersService } from '../../customers/customers.service';
 import { esConsumidorFinal } from '../../customers/consumidor-final';
 import { InvoicesService } from 'src/invoices/invoices.service';
 import { EmailService } from 'src/email/email.service';
 import { MessagesWsService } from 'src/messages-ws/messages-ws.service';
 import { Proforma } from '../plantillas/proforma';
-import { FacturacionMsClient } from '../facturacion-ms/facturacion-ms.client';
+import { EmisionResponse, FacturacionMsClient } from '../facturacion-ms/facturacion-ms.client';
+import {
+  compararComprobante,
+  datosDeLaVenta,
+  MAX_CAMBIOS_DE_NUMERO,
+  mensajeNumeroUsado,
+  NumeroUsadoError
+} from './comprobante-del-ms';
+import { TotalesComprobante, totalesDelComprobante } from './totales-comprobante';
 import { CloudApiService } from 'src/cloud-api/cloud-api.service';
 import { Invoice } from 'src/invoices/entities/invoice.entity';
 import { isUUID } from 'class-validator';
@@ -378,7 +386,7 @@ export class FacturasService {
         if ( yaConsumido && !( await this.numeroTomadoPorOtraFactura( sucursalId, propio, entity_id ) ) ) {
           this.logger.log(`Factura ${ entity_id }: se reutiliza su número ${ propio }.`);
 
-          return { numComprobante: propio, ambiente };
+          return { numComprobante: propio, ambiente, esNuevo: false };
         }
       }
     }
@@ -390,7 +398,7 @@ export class FacturasService {
 
     this.logger.log(`Factura ${ entity_id ?? '(sin id)' }: número ${ reservado.numComprobante } reservado.`);
 
-    return reservado;
+    return { ...reservado, esNuevo: true };
   }
 
   async generarNotaCredito( datosFactura, entity: string = 'Invoice' ){
@@ -485,7 +493,9 @@ export class FacturasService {
     sucursal_id: any,
     entity_id: string = null,
     entity: string = 'Invoice',
-    send_messages: boolean = true
+    send_messages: boolean = true,
+    /** La factura se acaba de crear: con su número todavía no se ha enviado nada. */
+    recienCreada: boolean = false
   ){
 
     const clientFound = await this.customerService.findOne( datosFactura.customer_id );
@@ -523,7 +533,7 @@ export class FacturasService {
     // escrito en la factura (ver reservarNumeroComprobante). Va después de las
     // validaciones de arriba para no gastar un número en una factura que ni
     // siquiera se puede armar.
-    const { numComprobante, ambiente } = await this.numeroParaEmitir( sucursal_id, entity_id );
+    const { numComprobante, ambiente, esNuevo } = await this.numeroParaEmitir( sucursal_id, entity_id );
 
     const payload = {
       ambiente: ambiente == 'PRUEBA' ? 'test' : 'prod',
@@ -569,7 +579,7 @@ export class FacturasService {
     if ( descripcion.length >= 3 )
       payload['informacion_adicional'] = [{ nombre: 'Descripcion', value: descripcion }];
 
-    const data = await this.facturacionMs.emitirFactura( payload );
+    const data = await this.emitirConNumeroLibre( payload, sucursal_id, entity_id, esNuevo || recienCreada );
 
     if ( entity_id ) {
       await this.invoiceService.update( entity_id, {
@@ -578,17 +588,79 @@ export class FacturasService {
         estadoSRI:          this.estadoOPendiente( data.estado ),
         // El microservicio respondió: el error de un intento anterior ya no
         // aplica y, si se dejara, se vería como si el SRI lo hubiera devuelto.
-        respuestaSRI:       null
+        respuestaSRI:       null,
+        // Los que se emitieron: los precios pudieron cambiar desde que se guardó.
+        ...totalesDelComprobante( payload.items )
       } as any );
     }
 
     this.messageWsService.updateStateInvoice( datosFactura.user_id );
 
     // Al consumidor final no se le envia nada: no hay correo ni celular reales.
-    if ( send_messages && !esConsumidorFinal( cliente ) )
+    // Sin autorizar tampoco: el RIDE todavía no es un comprobante válido.
+    const autorizada = ( data.estado ?? '' ).toString().trim() === 'AUTORIZADO';
+
+    if ( send_messages && autorizada && !esConsumidorFinal( cliente ) )
       await this.enviarComprobantes( data, infoCompany[0], cliente );
 
     return { ok: true, ...data };
+  }
+
+  /**
+   * Emite y, si el número es de otra venta, reserva el siguiente e intenta de
+   * nuevo. Cada número queda escrito en la factura ANTES de emitir con él.
+   *
+   * Si ya se había intentado con ese número, podría ser un envío anterior de esta
+   * misma venta, con datos que cambiaron después. Salvo que se compruebe que es de
+   * otra, no lo cambia: quedaría facturada dos veces.
+   */
+  private async emitirConNumeroLibre(
+    payload: any,
+    sucursal_id: any,
+    entity_id: string | null,
+    sinUsar: boolean
+  ): Promise<EmisionResponse> {
+    for ( let cambios = 0; ; cambios++ ) {
+      try {
+        const { estab, ptoEmi, secuencial } = payload.emisor;
+        const data = await this.facturacionMs.emitirFactura( payload );
+
+        // Mismo contenido no significa misma venta (p. ej. dos ventas iguales a
+        // consumidor final con el número repetido).
+        if ( data.yaExistia && await this.claveDeOtraVenta( data.claveAcceso, entity_id ) )
+          throw new NumeroUsadoError( `${ estab }-${ ptoEmi }-${ secuencial }`, data.claveAcceso );
+
+        return data;
+      } catch ( error ) {
+        if ( !( error instanceof NumeroUsadoError ) || cambios >= MAX_CAMBIOS_DE_NUMERO ) throw error;
+
+        // Un número recién reservado no puede ser de un envío anterior de esta venta.
+        const esDeOtra = sinUsar || cambios > 0 || await this.numeroDeOtraVenta( error, entity_id );
+
+        if ( !esDeOtra ) throw error;
+
+        const { numComprobante } = await this.reservarNumeroComprobante( sucursal_id );
+        const [ estab, ptoEmi, secuencial ] = numComprobante.split('-');
+
+        this.logger.warn(`${ error.message } Se emite con el ${ numComprobante }.`);
+
+        if ( entity_id )
+          await this.invoiceService.update( entity_id, { numero_comprobante: numComprobante } as any );
+
+        payload.emisor = { ...payload.emisor, estab, ptoEmi, secuencial };
+      }
+    }
+  }
+
+  /** ¿Está comprobado que el número es de otra venta? (ver `NumeroUsadoError`). */
+  private async numeroDeOtraVenta( { claveExistente }: NumeroUsadoError, ventaId: string | null ): Promise<boolean> {
+    return claveExistente === null
+      || ( !!claveExistente && this.claveDeOtraVenta( claveExistente, ventaId, true ) );
+  }
+
+  /** Totales de la venta tal como se emitirá, o null si sus valores no son válidos. */
+  totalesDeLaVenta( datosFactura ): TotalesComprobante | null {
+    return totalesDelComprobante( this.construirItems( datosFactura ) );
   }
 
   private construirItems( datosFactura ) {
@@ -927,34 +999,49 @@ export class FacturasService {
    */
   async verificarEstadoSRI( datosFactura ) {
 
-    const claveGuardada = ( datosFactura.clave_acceso ?? '' ).toString().trim();
-    const numero = ( datosFactura.numero_comprobante ?? datosFactura.num_comprobante ?? '' )
-      .toString().trim();
+    const entity_id = datosFactura.id ?? datosFactura.pago_id;
 
-    // El MS busca indistintamente por clave de acceso o por numero de
-    // comprobante, que es lo unico que queda cuando la emision no respondio.
-    const termino = claveGuardada || numero;
+    // La clave, el número y la sucursal salen de la base, no de la petición: lo
+    // que se encuentre con ellos se guarda en esta venta.
+    const venta = isUUID( entity_id )
+      ? await this.dataSource.getRepository( Invoice ).findOne({
+          where:     { id: entity_id },
+          relations: { customer_id: true, user_id: true, sucursal_id: { company_id: true } }
+        })
+      : null;
 
-    if ( !termino )
+    if ( !venta )
+      throw new BadRequestException('No se encontró la factura que se quiere verificar.');
+
+    const claveGuardada = ( venta.clave_acceso ?? '' ).toString().trim();
+    const numeroGuardado = ( venta.numero_comprobante ?? '' ).toString().trim();
+
+    // Una proforma no tiene número ("--- --- ---------").
+    const numero = NUMERO_COMPROBANTE.test( numeroGuardado ) ? numeroGuardado : '';
+
+    if ( !claveGuardada && !numero )
       throw new BadRequestException(
         'La factura no tiene clave de acceso ni numero de comprobante: no se puede verificar.'
       );
 
-    let comprobante;
+    let comprobante = claveGuardada ? await this.buscarEnElMs( claveGuardada ) : null;
 
-    try {
-      comprobante = await this.facturacionMs.consultarFactura( termino );
-    } catch (error) {
-      throw new BadRequestException(
-        `El servicio de facturacion no tiene registrado el comprobante ${ termino }: ` +
-        'la emision nunca llego a enviarse. Vuelve a emitir la factura.'
-      );
+    // Sin clave (se perdió la respuesta) o con una que ya no existe (cambió al
+    // volver a emitirse) queda el número. Puede ser el de otra empresa o el de
+    // otra venta, así que se comprueba antes de guardar nada.
+    if ( !comprobante && numero ) {
+      comprobante = await this.buscarEnElMs( numero );
+
+      if ( comprobante ) await this.exigirQueSeaDeLaVenta( comprobante, venta );
     }
 
-    // Al buscar por numero de comprobante puede aparecer el de otra empresa: ese
-    // numero se repite entre emisores. Se compara el RUC antes de adoptar nada.
-    if ( !claveGuardada )
-      await this.validarEmisorDelComprobante( comprobante, datosFactura );
+    if ( !comprobante )
+      throw new BadRequestException(
+        `El servicio de facturacion no tiene registrado el comprobante ${ claveGuardada || numero }: ` +
+        'la emision nunca llego a enviarse. Vuelve a emitir la factura.'
+      );
+
+    let claveAcceso = comprobante.claveAcceso;
 
     let estado  = ( comprobante.estado ?? '' ).toString().trim();
     let mensaje = comprobante.mensaje ?? '';
@@ -962,77 +1049,100 @@ export class FacturasService {
     // Si el SRI todavia no la dio por autorizada, el MS vuelve a consultarla (o
     // la reenvia si habia sido devuelta).
     if ( estado !== 'AUTORIZADO' ) {
-      const reenvio = await this.facturacionMs.reenviarFactura(
-        comprobante.claveAcceso ?? termino
-      );
+      const reenvio = await this.facturacionMs.reenviarFactura( claveAcceso );
 
+      // La clave lleva la fecha: si se volvió a emitir otro día, es distinta.
+      if ( reenvio?.claveAcceso ) claveAcceso = reenvio.claveAcceso;
       if ( reenvio?.estado ) estado = reenvio.estado.toString().trim();
-      if ( reenvio?.mensaje ) mensaje = reenvio.mensaje;
+      // Ya autorizada, el motivo del intento anterior no aplica.
+      if ( reenvio?.mensaje || estado === 'AUTORIZADO' ) mensaje = reenvio?.mensaje ?? '';
     }
 
     this.logger.log(
-      `Verificacion de ${ comprobante.numeroComprobante ?? termino }: ${ estado }`
+      `Verificacion de ${ comprobante.numeroComprobante ?? numero }: ${ estado }`
     );
 
     // Con el SRI caido el MS responde sin estado: se normaliza una sola vez para
     // que coincida lo que se guarda y lo que se le contesta al front.
     estado = this.estadoOPendiente( estado );
 
-    const entity_id = datosFactura.id ?? datosFactura.pago_id;
-
-    if ( entity_id ) {
-      await this.invoiceService.update( entity_id, {
-        // La clave de acceso es lo que faltaba: sin ella no se puede descargar
-        // el RIDE ni el XML, ni anular la factura.
-        clave_acceso:       comprobante.claveAcceso,
-        numero_comprobante: comprobante.numeroComprobante ?? numero,
-        estadoSRI:          estado,
-        respuestaSRI:       mensaje || null
-      } as any );
-    }
+    await this.invoiceService.update( venta.id, {
+      // La clave de acceso es lo que faltaba: sin ella no se puede descargar
+      // el RIDE ni el XML, ni anular la factura.
+      clave_acceso:       claveAcceso,
+      numero_comprobante: comprobante.numeroComprobante ?? numero,
+      estadoSRI:          estado,
+      respuestaSRI:       mensaje || null
+    } as any );
 
     // Una factura que se autorizó pero cuya respuesta se perdió llega acá con un
     // número que la secuencia puede no haber pasado todavía.
     await this.avanzarSecuenciaSiHaceFalta(
-      datosFactura.sucursal_id,
+      venta.sucursal_id,
       comprobante.numeroComprobante ?? numero,
-      comprobante.claveAcceso
+      claveAcceso
     );
 
-    this.messageWsService.updateStateInvoice( datosFactura.user_id?.id ?? datosFactura.user_id );
+    this.messageWsService.updateStateInvoice( venta.user_id?.id ?? datosFactura.user_id );
 
     return {
       ok: true,
       estado,
-      clave_acceso: comprobante.claveAcceso,
+      clave_acceso: claveAcceso,
       numero_comprobante: comprobante.numeroComprobante ?? numero,
       mensaje
     };
   }
 
-  /** Que el comprobante hallado sea de la misma empresa que emitio la factura. */
-  private async validarEmisorDelComprobante( comprobante, datosFactura ) {
+  /**
+   * Comprobante del microservicio, o null si confirma que no lo tiene. Cualquier
+   * otro fallo se informa: darlo por inexistente llevaría a emitir otra vez una
+   * factura que quizá ya está autorizada.
+   */
+  private async buscarEnElMs( termino: string ): Promise<any | null> {
+    try {
+      const comprobante = await this.facturacionMs.consultarFactura( termino );
 
-    const sucursalId = datosFactura.sucursal_id?.id ?? datosFactura.sucursal_id;
+      return comprobante?.claveAcceso ? comprobante : null;
+    } catch ( error ) {
+      if ( error?.estadoHttp === 400 || error?.estadoHttp === 404 ) return null;
 
-    if ( !sucursalId ) return;
-
-    const [ sucursal ] = await this.sucursalRepository.find({
-      relations: { company_id: true },
-      where: { id: sucursalId }
-    });
-
-    const rucEmpresa = sucursal?.company_id?.ruc?.toString().trim();
-    const rucComprobante = (
-      comprobante?.factura?.infoTributaria?.ruc ??
-      this.rucDeClaveAcceso( comprobante?.claveAcceso )
-    )?.toString().trim();
-
-    if ( rucEmpresa && rucComprobante && rucEmpresa !== rucComprobante )
       throw new BadRequestException(
-        `El comprobante ${ comprobante?.numeroComprobante } encontrado es del RUC ${ rucComprobante }, ` +
+        'No se pudo consultar el servicio de facturación. Intenta más tarde y no vuelvas a emitir la factura todavía.'
+      );
+    }
+  }
+
+  /** Que el comprobante hallado por número sea el de esta venta y no el de otra. */
+  private async exigirQueSeaDeLaVenta( comprobante: any, venta: Invoice ): Promise<void> {
+    const comparacion = compararComprobante( comprobante, datosDeLaVenta( venta ) );
+
+    if ( comparacion === 'otro-emisor' )
+      throw new BadRequestException(
+        `El comprobante ${ comprobante.numeroComprobante } encontrado es de otra empresa o de otro ambiente, ` +
         'no del emisor de esta factura.'
       );
+
+    if ( comparacion === 'otra-factura' || await this.claveDeOtraVenta( comprobante.claveAcceso, venta.id ) )
+      throw new BadRequestException( mensajeNumeroUsado( comprobante.numeroComprobante ) );
+  }
+
+  /** ¿Otra venta ya tiene esta clave de acceso? */
+  private async claveDeOtraVenta(
+    claveAcceso: string,
+    ventaId: string | null,
+    soloAutorizadas = false
+  ): Promise<boolean> {
+    const otra = await this.dataSource.getRepository( Invoice ).findOne({
+      where:  {
+        clave_acceso: claveAcceso,
+        ...( ventaId && { id: Not( ventaId ) } ),
+        ...( soloAutorizadas && { estadoSRI: In([ 'AUTORIZADO', 'ANULADO' ]) } )
+      },
+      select: { id: true }
+    });
+
+    return !!otra;
   }
 
   /** En la clave de acceso el RUC ocupa los digitos 11 al 23 de los 49. */

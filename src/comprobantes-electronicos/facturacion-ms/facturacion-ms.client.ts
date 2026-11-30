@@ -1,8 +1,9 @@
-import { Injectable, InternalServerErrorException, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, InternalServerErrorException, Logger } from '@nestjs/common';
 import axios from 'axios';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as FormData from 'form-data';
+import { facturaYaEmitida, NumeroUsadoError, numeroUsadoPorOtra } from '../facturas/comprobante-del-ms';
 
 /**
  * Cliente del microservicio de comprobantes electrónicos (electronic-invoice-ms).
@@ -17,6 +18,8 @@ export interface EmisionResponse {
   claveAcceso: string;
   numeroComprobante: string;
   estado: string;
+  /** El número ya tenía una factura con el mismo contenido: no se emitió otra. */
+  yaExistia?: boolean;
 }
 
 export interface AnulacionResponse extends EmisionResponse {
@@ -113,13 +116,29 @@ export class FacturacionMsClient {
     }
   }
 
-  /** Emite una factura. Devuelve lo que responde el SRI a través del MS. */
+  /**
+   * Emite una factura. Devuelve lo que responde el SRI a través del MS o, si el
+   * número ya tiene una factura con el mismo contenido (p. ej. se emitió y se
+   * perdió la respuesta), esa factura con `yaExistia`.
+   */
   async emitirFactura(payload: any): Promise<EmisionResponse> {
     const url = `${this.host}/v1/factura/emision`;
     try {
       const { data } = await axios.post(url, payload, { timeout: this.TIMEOUT, headers: this.auth });
       return data;
     } catch (error) {
+      const existente = facturaYaEmitida( error );
+
+      if ( existente ) {
+        this.logger.warn(`La factura ${ existente.numeroComprobante } ya estaba emitida (${ existente.estado || 'sin estado' }).`);
+        return existente;
+      }
+
+      if ( numeroUsadoPorOtra( error ) ) {
+        const { estab, ptoEmi, secuencial } = payload?.emisor ?? {};
+        throw NumeroUsadoError.desde( error, `${ estab }-${ ptoEmi }-${ secuencial }` );
+      }
+
       throw this.traducirError(error, 'emitir la factura');
     }
   }
@@ -256,6 +275,9 @@ export class FacturacionMsClient {
     // Quien reservó un secuencial necesita distinguir ese caso de un timeout o de
     // un 4xx/5xx, donde el comprobante pudo llegar al SRI.
     excepcion.codigoRed = error?.response ? undefined : error?.code;
+
+    // Permite distinguir "no existe" de un fallo de acceso o del servicio.
+    excepcion.estadoHttp = error?.response?.status;
 
     return excepcion;
   }

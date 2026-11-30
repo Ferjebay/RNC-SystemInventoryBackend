@@ -1,7 +1,8 @@
-import { Injectable, Logger, BadRequestException, InternalServerErrorException, NotFoundException } from '@nestjs/common';
+import { Injectable, HttpException, Logger, BadRequestException, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import { CreateInvoiceDto } from './dto/create-invoice.dto';
 import { UpdateInvoiceDto } from './dto/update-invoice.dto';
 import { InjectRepository } from '@nestjs/typeorm';
+import { isUUID } from 'class-validator';
 import { Invoice } from './entities/invoice.entity';
 import { Between, ILike, Not, Repository } from 'typeorm';
 import { Sucursal } from 'src/sucursal/entities/sucursal.entity';
@@ -78,38 +79,125 @@ export class InvoicesService {
       );
   }
 
+  /**
+   * Producto con cantidad no entera (la base no guarda decimales) y totales de la
+   * venta según el cálculo del microservicio.
+   */
+  private revisarProductos( venta: CreateInvoiceDto ) {
+    const invalido = venta.products.find( ({ cantidad }) => !Number.isInteger( Number( cantidad ) ) );
+
+    return {
+      cantidadInvalida: invalido && ( invalido.nombre || 'cada producto' ),
+      totales: this.facturaService.totalesDeLaVenta( venta )
+    };
+  }
+
+  /**
+   * Guarda los cambios y las líneas de una proforma, para editarla o emitirla.
+   *
+   * Todo en una transacción y con la fila bloqueada: si ya no es una proforma
+   * (doble clic, o se emitió desde otra pestaña) no cambia nada. Si no,
+   * reemplazaría los datos de una factura emitida o la emitiría dos veces.
+   */
+  private async guardarProforma(
+    id: string,
+    sucursal_id: Sucursal,
+    cambios: Partial<Invoice>,
+    products: any[]
+  ): Promise<void> {
+    if ( !isUUID( id ) )
+      throw new BadRequestException('No se encontró la proforma. Si es nueva, guárdala antes de emitirla.');
+
+    try {
+      await this.invoiceRepository.manager.transaction( async manager => {
+        // Sin relaciones: Postgres no permite bloquear el lado opcional de un join.
+        const proforma = await manager.findOne( Invoice, {
+          where: { id },
+          select: { id: true, estadoSRI: true },
+          lock: { mode: 'pessimistic_write' }
+        });
+
+        if ( !proforma )
+          throw new BadRequestException('La proforma no existe.');
+
+        if ( proforma.estadoSRI?.trim() !== 'PROFORMA' )
+          throw new BadRequestException(
+            'Esta proforma ya se emitió o se está emitiendo. Revísala en Ventas: no se guardó ningún cambio.'
+          );
+
+        const { sucursal_id: actual } = await manager.findOne( Invoice, {
+          where: { id },
+          relations: { sucursal_id: { company_id: true } }
+        });
+
+        const nueva = await manager.findOne( Sucursal, {
+          where: { id: ( sucursal_id as any )?.id ?? sucursal_id as any },
+          relations: { company_id: true }
+        });
+
+        if ( !nueva || actual?.company_id?.id !== nueva.company_id?.id )
+          throw new BadRequestException('La proforma no es de esta empresa.');
+
+        await manager.update( Invoice, id, { ...cambios, sucursal_id: { id: nueva.id } as Sucursal });
+
+        await manager.delete( InvoiceToProduct, { invoice_id: { id } });
+
+        // La pantalla muestra las líneas en orden inverso al guardado.
+        await manager.save( InvoiceToProduct, [ ...products ].reverse().map( product => new InvoiceToProduct(
+          product.cantidad,
+          product.v_total,
+          product.descuento,
+          { id },
+          product.id
+        )));
+      });
+    } catch (error) {
+      if ( error instanceof HttpException ) throw error;
+
+      this.handleDBExceptions( error );
+    }
+  }
+
   async create(createInvoiceDto: CreateInvoiceDto, sucursal_id: Sucursal) {
+
+    const { cantidadInvalida, totales } = this.revisarProductos( createInvoiceDto );
+
+    if ( cantidadInvalida )
+      throw new BadRequestException(`La cantidad de ${ cantidadInvalida } debe ser un número entero.`);
+
+    // Se guardan los totales que se emiten, no los que calcula la pantalla.
+    Object.assign( createInvoiceDto, totales );
 
     const { products, tipo, send_messages, name_proforma, ...rest } = createInvoiceDto;
 
     await this.validarCliente( createInvoiceDto, tipo, sucursal_id );
 
-    if ( createInvoiceDto.estadoSRI == 'PROFORMA' && tipo == 'PROFORMA' ) { // Editar proforma
+    const editarProforma = createInvoiceDto.estadoSRI == 'PROFORMA' && tipo == 'PROFORMA';
+
+    if ( editarProforma )
+      await this.guardarProforma( createInvoiceDto.id, sucursal_id, {
+        ...rest,
+        numero_comprobante: '--- --- ---------'
+      }, products );
+
+    // Con los cambios que tenga en pantalla, aunque no se hayan guardado antes: la
+    // venta tiene que quedar igual que la factura que se emite.
+    if ( tipo == 'EMISION' )
+      await this.guardarProforma( createInvoiceDto.id, sucursal_id, {
+        customer_id:    rest.customer_id,
+        forma_pago:     rest.forma_pago,
+        descripcion:    rest.descripcion,
+        porcentaje_iva: rest.porcentaje_iva,
+        subtotal:       rest.subtotal,
+        descuento:      rest.descuento,
+        ice:            rest.ice,
+        iva:            rest.iva,
+        total:          rest.total,
+        estadoSRI:      'PENDIENTE'
+      }, products );
+
+    if ( editarProforma ) {
       try {
-
-        await this.invoiceRepository.update(createInvoiceDto.id, {
-          ...rest,
-          numero_comprobante: '--- --- ---------'
-        });
-
-        await this.tablePivotRepository
-                  .createQueryBuilder('pivot')
-                  .delete()
-                  .where("invoice_id = :id", { id: createInvoiceDto.id })
-                  .execute();
-
-        const pivot: Array<InvoiceToProduct> = [];
-        products.forEach( product => {
-          pivot.unshift(new InvoiceToProduct(
-            product.cantidad,
-            product.v_total,
-            product.descuento,
-            createInvoiceDto.id,
-            product.id
-          ));
-        })
-        this.tablePivotRepository.save( pivot );
-
         const ruta = path.resolve(__dirname, `../../static/SRI/PROFORMAS`);
 
         if(await fs.existsSync(`${ ruta }/${ name_proforma }`))
@@ -168,10 +256,8 @@ export class InvoicesService {
             ));
           })
           this.tablePivotRepository.save( pivot );
-        }else{
-          await this.invoiceRepository.update( createInvoiceDto.id, { estadoSRI: "PENDIENTE" } );
+        }else
           invoiceCreated.id = createInvoiceDto.id
-        }
 
         if (createInvoiceDto.tipo == 'FACTURA' || createInvoiceDto.tipo == 'EMISION') {
           // Corre en segundo plano: la respuesta no espera al SRI. Sin el .catch
@@ -182,7 +268,8 @@ export class InvoicesService {
             sucursal_id,
             invoiceCreated.id,
             'Invoice',
-            createInvoiceDto.send_messages
+            createInvoiceDto.send_messages,
+            createInvoiceDto.tipo == 'FACTURA'
           ).catch( async error => {
             const motivo = error?.response?.data?.message ?? error?.message ?? 'error desconocido';
 
